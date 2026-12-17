@@ -1,0 +1,850 @@
+---
+title: "101023-Visium SW vs tNS"
+output: html_document
+date: "2023-10-07"
+---
+
+##Visium SW vs tNs at 28dpi
+
+NOTE: followed tutorials from:
+
+<https://nbisweden.github.io/workshop-scRNAseq/labs/compiled/seurat/seurat_07_spatial.html>
+
+<https://satijalab.org/seurat/articles/spatial_vignette.html#working-with-multiple-slices-in-seurat>
+
+```{r setup}
+knitr::opts_chunk$set(echo = TRUE)
+
+#if (!requireNamespace("BiocManager", quietly = TRUE))
+ #   install.packages("BiocManager")
+#BiocManager::install("SeuratData")
+
+library(Seurat)
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+library(cowplot)
+library(Seurat)
+library(SeuratObject)
+library(stringr)
+library(ggrepel)
+library(SummarizedExperiment)
+library(biomaRt)
+library(RColorBrewer)
+library(readxl)
+library(rhdf5)
+library(fdrtool)
+library(topGO)
+library(SeuratDisk)
+library(wesanderson)
+
+
+
+mart = useMart(  biomart="ENSEMBL_MART_ENSEMBL", 
+                 dataset="mmusculus_gene_ensembl")
+
+setwd("/Users/fmreza/Desktop/Visium/")
+
+```
+
+##Load data
+
+```{r}
+# Specify the path to the HDF5 file
+
+transpl1 <- Load10X_Spatial(data.dir = "/Users/fmreza/Desktop/Visium/transpl1", filename =
+"filtered_feature_bc_matrix.h5", assay = "Spatial", slice = "transpl1", filter.matrix = TRUE)
+
+transpl2 <- Load10X_Spatial(data.dir = "/Users/fmreza/Desktop/Visium/transpl2", filename =
+"filtered_feature_bc_matrix.h5", assay = "Spatial", slice = "transpl2", filter.matrix = TRUE)
+
+sw <- Load10X_Spatial(data.dir = "/Users/fmreza/Desktop/Visium/SW", filename =
+"filtered_feature_bc_matrix.h5", assay = "Spatial", slice = "sw", filter.matrix = TRUE)
+```
+
+##Merge data sets
+
+```{r}
+
+transpl1$orig.ident <- "transpl1"
+transpl2$orig.ident <- "transpl2"
+sw$orig.ident <- "sw"
+
+# Merge the datasets
+merged_seurat <- merge(transpl1, y = c(transpl2, sw), 
+                       add.cell.ids = c("transpl1", "transpl2", "sw"))
+
+```
+
+##QC Similar to scRNAseq we use statistics on number of counts, number of features and percent mitochondria for quality control.
+
+Now the counts and feature counts are calculated on the Spatial assay, so they are named “nCount_Spatial” and “nFeature_Spatial”.
+
+```{r}
+
+merged_seurat <- PercentageFeatureSet(merged_seurat, "^mt-", col.name = "percent_mito")
+merged_seurat <- PercentageFeatureSet(merged_seurat, "^Hb.*-", col.name = "percent_hb")
+
+
+VlnPlot(merged_seurat, features = c("nCount_Spatial", "nFeature_Spatial", "percent_mito",
+    "percent_hb"), pt.size = 0.1, ncol = 2, split.by = "orig.ident") + NoLegend()
+
+SpatialFeaturePlot(merged_seurat, features = c("nCount_Spatial", "nFeature_Spatial", "percent_mito"))
+
+```
+
+##Filter
+
+Select all spots with less than 25% mitocondrial reads, less than 10% hb-reads and 500 detected genes.
+
+```{r}
+
+merged_seurat <- merged_seurat[, merged_seurat$nFeature_Spatial > 500 & merged_seurat$percent_mito < 25 & merged_seurat$percent_hb < 10]
+
+SpatialFeaturePlot(merged_seurat, features = c("nCount_Spatial", "nFeature_Spatial", "percent_mito"))
+
+
+FeatureScatter(merged_seurat, "nCount_Spatial", "nFeature_Spatial", group.by = "orig.ident", pt.size = 1)
+
+```
+
+##Filter out mitochondrial genes
+
+```{r}
+
+dim(merged_seurat)
+
+# Filter Bl1
+merged_seurat <- merged_seurat[!grepl("Bc1", rownames(merged_seurat)), ]
+
+# Filter Mitocondrial
+merged_seurat <- merged_seurat[!grepl("^mt-", rownames(merged_seurat)), ]
+
+# Filter Hemoglobin gene
+merged_seurat <- merged_seurat[!grepl("^Hb.*-", rownames(merged_seurat)), ]
+
+dim(merged_seurat)
+
+```
+
+##Analysis
+
+For ST data, the Seurat team recommends to use SCTranform for normalization, so we will do that. SCTransform will select variable genes and normalize in one step.
+
+```{r}
+merged_seurat <- SCTransform(merged_seurat, assay = "Spatial", verbose = TRUE, method = "poisson")
+
+SaveH5Seurat(merged_seurat, filename = "merged_seurat_SCTransform_knit.h5Seurat")
+
+```
+
+Now we can plot gene expression of individual genes, the gene Hpca is a strong hippocampal marker and Ttr is a marker of the choroid plexus.
+
+```{r}
+SpatialFeaturePlot(merged_seurat, features = c("Hpca", "Ttr"))
+
+```
+
+##Dimentionality reduction and clustering
+
+We can then now run dimensionality reduction and clustering using the same workflow as we use for scRNA-seq analysis. **Ran on the SCT assay.**
+
+```{r}
+merged_seurat <- RunPCA(merged_seurat, assay = "SCT", npcs = 50)
+
+DimPlot(merged_seurat, reduction = "pca", group.by = "orig.ident", dims = 1:2)
+
+ElbowPlot(merged_seurat, reduction = "pca", ndims = 50)
+
+```
+
+##tSNE
+
+```{r}
+#Chose 20 dims from elbow plot
+merged_seurat <- RunTSNE(merged_seurat, reduction = "pca", dims = 1:20, perplexity = 30, max_iter = 1000,
+    theta = 0.5, eta = 200, num_threads = 0)
+# see ?Rtsne and ?RunTSNE for more info
+
+DimPlot(merged_seurat, reduction = "tsne", group.by = "orig.ident")
+```
+
+##Integration Quite often there are strong batch effects between different ST sections, so it may be a good idea to integrate the data across sections.
+
+We will do a similar integration as in the Data Integration lab, but this time we will use the SCT assay for integration. Therefore we need to run PrepSCTIntegration which will compute the sctransform residuals for all genes in both the datasets.
+
+```{r}
+# create a list of the original data that we loaded to start with
+st.list <- list(transpl1 = transpl1, transpl2 = transpl2, sw=sw)
+
+# run SCT datasets
+
+st.list <- lapply(st.list, SCTransform, assay = "Spatial", method = "poisson")
+
+st.list.lapply <- st.list
+
+# need to set maxSize for PrepSCTIntegration to work
+options(future.globals.maxSize = 2000 * 1024^2)  # set allowed size to 2K MiB
+
+#st.features <- SelectIntegrationFeatures(st.list, nfeatures = 3000)
+
+common.features <- Reduce(intersect, lapply(st.list, function(x) rownames(x@assays$SCT@scale.data)))
+st.features <- SelectIntegrationFeatures(st.list, nfeatures = 3000)
+st.features <- intersect(st.features, common.features)
+
+st.list <- PrepSCTIntegration(object.list = st.list, anchor.features = st.features)
+
+```
+
+Now we can perform the actual integration.
+
+```{r}
+int.anchors <- FindIntegrationAnchors(object.list = st.list, normalization.method = "SCT", anchor.features = st.features)
+
+brain.integrated <- IntegrateData(anchorset = int.anchors, normalization.method = "SCT")
+
+```
+
+Then we run dimensionality reduction and clustering as before.
+
+```{r}
+#PCA
+brain.integrated <- RunPCA(brain.integrated, npcs = 50)
+
+DimPlot(brain.integrated, reduction = "pca", group.by = "orig.ident", dims = 1:2)
+
+ElbowPlot(brain.integrated, reduction = "pca", ndims = 50)
+
+brain.integrated <- FindNeighbors(brain.integrated, dims = 1:30)
+
+brain.integrated <- FindClusters(brain.integrated)
+
+brain.integrated <- RunUMAP(brain.integrated, dims = 1:30)
+
+brain.integrated <- RunTSNE(brain.integrated, reduction = "pca", dims = 1:20, perplexity = 30, max_iter = 1000,
+    theta = 0.5, eta = 200, num_threads = 0)
+
+DimPlot(brain.integrated, reduction = "tsne", group.by = "orig.ident")
+
+```
+
+##tSNE
+
+```{r}
+brain.integrated <- RunTSNE(brain.integrated, reduction = "pca", dims = 1:16, perplexity = 30, max_iter = 1000, theta = 0.5, eta = 200, num_threads = 0)
+# see ?Rtsne and ?RunTSNE for more info
+
+DimPlot(brain.integrated, reduction = "tsne", group.by = "orig.ident")
+
+pal.9 <- wes_palette("Zissou1", 9, type ="continuous")
+pal.18 <- c(pal.9,wes_palette("GrandBudapest1", 9, type ="continuous"))
+
+DimPlot(brain.integrated, reduction = "tsne", group.by = "ident" )
+
+
+```
+
+##UMAP
+
+```{r}
+brain.integrated <- FindNeighbors(brain.integrated, reduction = "pca", dims = 1:30)
+brain.integrated <- FindClusters(brain.integrated)
+brain.integrated <- RunUMAP(brain.integrated, reduction = "pca", dims = 1:30)
+
+DimPlot(brain.integrated, reduction = "umap", group.by = c("ident", "orig.ident"))
+
+```
+
+Comparison pca, tsne, umap by group
+
+```{r}
+plot_grid(ncol = 3, DimPlot(brain.integrated, reduction = "pca", group.by = "orig.ident"),
+    DimPlot(brain.integrated, reduction = "tsne", group.by = "orig.ident"), DimPlot(brain.integrated,
+        reduction = "umap", group.by = "orig.ident"))
+```
+
+```{r}
+SpatialDimPlot(brain.integrated, images = "transpl1", stroke = 0, pt.size.factor = 2 , label = TRUE,label.size = 3)
+
+plot1 <- SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = 16), facet.highlight = TRUE, images = "transpl1")
+
+SpatialDimPlot(brain.integrated, images = "transpl2", stroke = 0, pt.size.factor = 2 , label = TRUE,label.size = 3)
+
+plot1 <- SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = 16), facet.highlight = TRUE, images = "transpl2")
+
+plot1 <- SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = 16), facet.highlight = TRUE, images = "sw")
+
+SpatialDimPlot(brain.integrated, images = "sw", stroke = 0, pt.size.factor = 2 , label = TRUE,label.size = 3)
+
+plot1 <- SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = 16), facet.highlight = TRUE, images = "sw")
+
+```
+
+Plot each cluster
+
+```{r}
+
+SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(brain.integrated), images = "transpl1", facet.highlight = TRUE, ncol = 7)
+
+SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(brain.integrated), images = "transpl2", facet.highlight = TRUE, ncol = 7)
+
+SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(brain.integrated), images = "sw", facet.highlight = TRUE, ncol = 7)
+
+#Cluster 16
+plot1 <- SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = 16), facet.highlight = TRUE, images = "transpl1")
+plot2 <- SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = 16), facet.highlight = TRUE, images = "transpl2")
+plot3 <- SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = 16), facet.highlight = TRUE, images = "sw")
+
+plot1+plot2+plot3
+
+SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = c(2,16)), facet.highlight = TRUE, images = "transpl1")
+
+SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = c(2,16)), facet.highlight = TRUE, images = "transpl2")
+
+SpatialDimPlot(brain.integrated, cells.highlight = CellsByIdentities(object = brain.integrated, idents = c(2,16)), facet.highlight = TRUE, images = "sw")
+
+```
+
+### OPC scores
+
+```{r}
+
+ARO_genes <- c("Bcl3",
+"Socs3",
+"Plvap",
+"Serpina3n",
+"Fos",
+"Flnc",
+"Anxa2",
+"Cebpb",
+"Steap3",
+"Junb",
+"Fxyd1",
+"Tagln2",
+"Vim",
+"Cebpd",
+"Ssbp4",
+"Rnase4",
+"C4b",
+"Trib1",
+"Naprt",
+"Fxyd7",
+"Lgi4",
+"Emp3",
+"Pros1",
+"Rab3b",
+"Cd44",
+"Snx10",
+"Gas6",
+"Gadd45a",
+"Abcc4",
+"Itih5",
+"Cela1",
+"Gadd45b",
+"Pfkfb4",
+"Pcdhb9",
+"Cadps2",
+"Rhoj",
+"Adam11",
+"Cacng5",
+"Masp1",
+"Parp3",
+"Cmbl",
+"Piezo2",
+"Nrtn",
+"7630403G23Rik",
+"Itgb5",
+"Irf2bpl",
+"Bbc3",
+"Sbno2",
+"Ccdc136",
+"Kcnab1",
+"Diaph1",
+"Rassf4",
+"Anxa4",
+"Plp2",
+"Sparc",
+"Amacr",
+"Myc",
+"Stat3",
+"Klf10",
+"Tamalin",
+"Nupr1",
+"Slc9a3r2",
+"Syne2",
+"Rbms1",
+"Arhgap15",
+"Sspo",
+"Nol3",
+"Tspo",
+"Foxj1",
+"Aldh1l2",
+"Thbs3",
+"Irf1",
+"Cdh8",
+"Tmc3",
+"Tpk1",
+"Gas2l1",
+"Mvp",
+"Lbh",
+"Slc39a14",
+"Garnl3",
+"Cmip",
+"Fam20c",
+"Map3k5",
+"Zfp579",
+"Flot1",
+"Gfap",
+"Crnde",
+"Tram2",
+"Vwa5a",
+"Col9a3",
+"Slc4a8",
+"Adam9",
+"Tubg2",
+"Dync1i1",
+"Stard10",
+"Neat1")
+
+# Check which genes are present in the dataset
+genes_in_data <- intersect(ARO_genes, rownames(brain.integrated))
+
+if (length(genes_in_data) == 0) {
+  stop("None of the specified genes are found in the dataset.")
+}
+
+# Calculate module score
+brain.integrated <- AddModuleScore(brain.integrated, 
+                                   features = list(genes_in_data), 
+                                   name = "ExpressionScoreARO",
+                                   ctrl = 10)  # Reduce the number of background genes
+
+#IRO
+IRO_genes <- c("H2-D1",
+"H2-K1",
+"Ifit3",
+"Ifit1",
+"Usp18",
+"Ifi27l2a",
+"H2-T23",
+"Irf7",
+"Igtp",
+"Rsad2",
+"Gbp7",
+"Gbp3",
+"Tap1",
+"Ifih1",
+"Bst2",
+"Rtp4",
+"Ddx58",
+"Eif2ak2",
+"Psmb8",
+"Zc3hav1",
+"Irgm1",
+"B2m",
+"Irf9",
+"Stat1",
+"Ifit3b",
+"Gm20257",
+"Ifi27",
+"Pard6g",
+"Gm48249")
+
+# Check which genes are present in the dataset
+genes_in_data_IRO <- intersect(IRO_genes, rownames(brain.integrated))
+
+if (length(genes_in_data_IRO) == 0) {
+  stop("None of the specified genes are found in the dataset.")
+}
+
+# Calculate module score
+brain.integrated <- AddModuleScore(brain.integrated, 
+                                   features = list(genes_in_data_IRO), 
+                                   name = "ExpressionScoreIRO",
+                                   ctrl = 10)  # Reduce the number of background genes
+
+ pal_tsne <- wes_palette("Zissou1", 100, type = "continuous")
+
+# Access and visualize the score
+FeaturePlot(brain.integrated, features = "ExpressionScoreARO1", cols = pal_tsne,  reduction = "tsne")
+SpatialFeaturePlot(brain.integrated, features = "ExpressionScoreARO1", crop = TRUE, pt.size.factor = 3, image.alpha = 0)
+
+FeaturePlot(brain.integrated, features = "ExpressionScoreIRO1", cols = pal_tsne,  reduction = "tsne")
+SpatialFeaturePlot(brain.integrated, features = "ExpressionScoreIRO1", crop = TRUE, pt.size.factor = 3, image.alpha = 0)
+
+FeaturePlot(brain.integrated, features = "Gpr17", cols = pal_tsne,  reduction = "tsne")
+SpatialFeaturePlot(brain.integrated, features = "Gpr17", crop = TRUE, pt.size.factor = 3, image.alpha = 0)
+
+SpatialFeaturePlot(brain.integrated, features = "Gpr17", crop = TRUE, pt.size.factor = 3, image.alpha = 0)
+
+DotPlot(brain.integrated,
+        features = genes_in_data_IRO,
+        cols = c("lightgrey", "red"),
+        dot.scale = 6) +
+  RotatedAxis() +
+  labs(title = "IRO1 score genes by cluster")
+
+
+sub <- subset(brain.integrated, idents = c("2", "16"))
+Idents(sub) <- factor(Idents(sub), levels = c("2", "16"))
+
+DotPlot(sub,
+        features = genes_in_data_IRO,
+        cols = c("lightgrey", "red"),
+        dot.scale = 6) +
+  RotatedAxis() 
+
+
+
+# Print summary statistics
+summary(brain.integrated$ExpressionScoreIRO1)
+
+```
+
+##Identification of Spatially Variable Features There are two main workflows to identify molecular features that correlate with spatial location within a tissue. The first is to perform differential expression based on spatially distinct clusters, the other is to find features that have spatial patterning without taking clusters or spatial annotation into account.
+
+First, we will do differential expression between clusters just as we did for the scRNAseq data before.
+
+```{r}
+# differential expression between cluster 18 and cluster 3
+de_markers <- FindMarkers(brain.integrated, ident.1 = 18, ident.2 = 3)
+
+# plot top markers
+SpatialFeaturePlot(object = brain.integrated, features = rownames(de_markers)[1], ncol = 3)
+SpatialFeaturePlot(object = brain.integrated, features = rownames(de_markers)[2], ncol = 3)
+SpatialFeaturePlot(object = brain.integrated, features = rownames(de_markers)[3], ncol = 3)
+SpatialFeaturePlot(object = brain.integrated, features = rownames(de_markers)[4], ncol = 3)
+
+#SaveH5Seurat(brain.integrated,filename = "brainIntegrated.h5Seurat")
+
+
+#write.csv(de_markers, file="FindMarkersCluster18vs3.csv")
+```
+
+In FindSpatiallyVariables the default method in Seurat (method = ‘markvariogram), is inspired by the Trendsceek, which models spatial transcriptomics data as a mark point process and computes a ’variogram’, which identifies genes whose expression level is dependent on their spatial location. More specifically, this process calculates gamma(r) values measuring the dependence between two spots a certain “r” distance apart. By default, we use an r-value of ‘5’ in these analyses, and only compute these values for variable genes (where variation is calculated independently of spatial location) to save time.
+
+```{r}
+
+#brain.integrated.feat <- FindSpatiallyVariableFeatures(brain.integrated, assay = 'SCT', features = VariableFeatures(brain.integrated)[1:1000], selection.method = 'markvariogram')
+
+# We would get top features from SpatiallyVariableFeatures 
+#top.features <- head(SpatiallyVariableFeatures(brain.integrated.feat, selection.method = 'markvariogram'), 6)
+
+#SaveH5Seurat(brain.integrated.feat,filename = "brainIntegratedVariableFeat.h5Seurat")
+
+brain.integrated.feat <- LoadH5Seurat("brainIntegratedVariableFeat.h5Seurat")
+
+
+```
+
+###Subset transplant
+
+```{r}
+
+
+cluster18 <- subset(brain.integrated, idents = "18")
+
+
+cluster18$orig.ident <- ifelse(cluster18$orig.ident == "sw","sw", "transpl")
+
+markers <- FindMarkers(cluster18,group.by ="orig.ident",  ident.1 = "transpl", ident.2 = "sw", test.use = "MAST")
+
+write.csv(markers, file="FindMarkerstNsvsSW.csv")
+
+oesw <- markers[markers$p_val_adj<0.05 & markers$avg_log2FC< -2,]
+oetN <- markers[markers$p_val_adj<0.05 & markers$avg_log2FC> 2,]
+
+
+markers$sig <- ifelse(markers$p_val_adj < 0.1 & abs(markers$avg_log2FC) > 2, 1, 0)
+
+
+ggplot(data=markers, aes(x=avg_log2FC , y=-log10(p_val_adj))) +
+  geom_point() +       
+  theme_minimal() +
+  geom_text_repel(label = ifelse(markers$sig==1, rownames(markers), ""),max.overlaps = 20)+
+        geom_vline(xintercept=c(-0.6, 0.6), col="red") +
+        geom_hline(yintercept=-log10(0.05), col="red")
+
+
+# plot top markers
+for(i in rownames(oetN))
+{
+print(SpatialFeaturePlot(object = cluster18, features = i, ncol = 3))
+print(SpatialFeaturePlot(object = brain.integrated, features = i, ncol = 3))
+}
+
+for(i in 1:5)
+{
+print(SpatialFeaturePlot(object = cluster18, features = rownames(oetN)[i], ncol = 3))
+print(SpatialFeaturePlot(object = brain.integrated, features = rownames(oetN)[i], ncol = 3))
+}
+
+DotPlot(cluster18, features = rownames(oetN),split.by  = "orig.ident") + RotatedAxis()
+
+DotPlot(cluster3.18, features = rownames(oetN),group.by  = "orig.ident") + RotatedAxis()
+
+DotPlot(cluster18, features = rownames(oesw),group.by  = "orig.ident") + RotatedAxis()
+
+print(SpatialFeaturePlot(object = cluster18, features = "Pfn3", ncol = 3))
+
+
+DotPlot(brain.integrated, features = rownames(oetN),idents = 18,group.by  = "orig.ident",) + RotatedAxis()
+
+print(SpatialFeaturePlot(object = cluster18, features = "Irf7", ncol = 3))
+print(SpatialFeaturePlot(object = brain.integrated, features = "Irf7", ncol = 3))
+
+print(SpatialFeaturePlot(object = cluster18, features = "Gbp2", ncol = 3))
+print(SpatialFeaturePlot(object = brain.integrated, features = "Gbp2", ncol = 3))
+
+print(SpatialFeaturePlot(object = cluster18, features = "Gbp2", ncol = 3))
+print(SpatialFeaturePlot(object = brain.integrated, features = "Ccl12", ncol = 3))
+
+print(SpatialFeaturePlot(object = cluster18, features = "Gpr17", ncol = 3))
+print(SpatialFeaturePlot(object = brain.integrated, features = "Gpr17", ncol = 3))
+```
+
+###GO analysis
+
+```{r}
+
+#Define universe
+all.genes <- rownames(brain.integrated)
+
+marker18vs3oe <- de_markers[de_markers$p_val_adj < 0.1 & de_markers$avg_log2FC>0.5,]
+marker18vs3dr <- de_markers[de_markers$p_val_adj < 0.1 & de_markers$avg_log2FC< -1,]
+
+
+#volcano plot
+
+library(ggrepel)
+# plot adding up all layers we have seen so far
+de_markers$sig <- ifelse(de_markers$p_val_adj < 0.00001 & abs(de_markers$avg_log2FC) > 2, 1, 0)
+
+
+ggplot(data=de_markers, aes(x=avg_log2FC , y=-log10(p_val_adj))) +
+  geom_point() +       
+  theme_minimal() +
+  geom_text_repel(label = ifelse(de_markers$sig==1, rownames(de_markers), ""),max.overlaps = 20)+
+        geom_vline(xintercept=c(-0.6, 0.6), col="red") +
+        geom_hline(yintercept=-log10(0.05), col="red")
+
+
+
+
+# define geneList as 1 if gene is in expressed.genes, 0 otherwise
+geneList18vs3oe <- ifelse(all.genes %in% rownames(marker18vs3oe), 1, 0)
+geneList18vs3dr <- ifelse(all.genes %in% rownames(marker18vs3dr), 1, 0)
+
+geneList18vs3dr<- as.vector(geneList18vs3dr)
+
+names(geneList18vs3oe) <- all.genes
+names(geneList18vs3dr) <- all.genes
+
+# Create topGOdata object
+    GOdata <- new("topGOdata",
+        ontology = "BP", # use biological process ontology
+        allGenes = geneList18vs3dr, #universe
+        geneSelectionFun = function(x)(x == 1),
+              annot = annFUN.org, mapping = "org.Mm.eg.db", ID = "SYMBOL")
+  
+
+# Test for enrichment using Fisher's Exact Test
+resultFisher <- runTest(GOdata, algorithm = "elim", statistic = "fisher")
+    
+GenTable(GOdata, Fisher = resultFisher, topNodes = 20, numChar = 60)
+    
+# Extract significant terms and their corresponding p-values
+table_result <- GenTable(GOdata, Fisher = resultFisher, topNodes = 200, numChar = 60)
+#table_result2 <- table_result[table_result$Significant>=2,]
+df<-NULL
+
+df$go <- paste(table_result$GO.ID[table_result$Fisher < 0.001],table_result$Term[table_result$Fisher < 0.001])
+df$pvalues <- as.numeric(table_result$Fisher[table_result$Fisher < 0.001])
+df$nsig <- as.numeric(table_result$Significant[table_result$Fisher < 0.001])
+df<-as.data.frame(df)
+
+df.0.5 <- df[order(df$pvalues),]
+
+ggplot(df.0.5,  aes(x = reorder(go, -pvalues), y = -log10(pvalues), fill = nsig)) +
+  geom_col() +
+  geom_text(aes(label = nsig),  size = 5, hjust = 1, color="white")+
+  coord_flip()
+
+ggplot(df.0.1,  aes(x = reorder(go, -pvalues), y = -log10(pvalues), fill = nsig)) +
+  geom_col() +
+  geom_text(aes(label = nsig),  size = 5, hjust = 1, color="white")+
+  coord_flip()
+
+marker18vs3oe.names <- getBM(filters= "external_gene_name", attributes=c( "external_gene_name","ensembl_gene_id","entrezgene_id","go_id"),values=rownames(marker18vs3oe),mart= mart)
+
+marker18vs3dr.names <- getBM(filters= "external_gene_name", attributes=c( "external_gene_name","ensembl_gene_id","entrezgene_id","go_id"),values=rownames(marker18vs3dr),mart= mart)
+
+DotPlot(cluster3.18, features = rownames(marker18vs3dr)[1:20],group.by  = "seurat_clusters") + RotatedAxis()
+
+DotPlot(cluster3.18, features = rownames(marker18vs3dr)[1:20],group.by  = "seurat_clusters") + RotatedAxis()
+
+DotPlot(cluster3.18, features = rownames(marker18vs3dr)[1:20],group.by  = "orig.ident") + RotatedAxis()
+
+oegoterms <- unique(marker18vs3oe.names$external_gene_name[marker18vs3oe.names$go_id=="GO:0019221"|marker18vs3oe.names$go_id=="GO:007605"|marker18vs3oe.names$go_id=="GO:0010977"])
+
+DotPlot(cluster3.18, features =oegoterms ,group.by  = "orig.ident") + RotatedAxis()
+DotPlot(cluster3.18, features =oegoterms ,group.by  = "seurat_clusters") + RotatedAxis()
+
+myelin_genes <- marker18vs3oe.names$external_gene_name[marker18vs3oe.names$go_id=="GO:0042552"]
+
+synapse <- unique(marker18vs3dr.names$external_gene_name[marker18vs3dr.names$go_id=="GO:0048167"|marker18vs3dr.names$go_id=="GO:0060078"|marker18vs3dr.names$go_id=="GO:0060291"])
+
+synapse <- synapse[!synapse %in% c("Itpka","Mef2c","Rgs14","Gabra1", "Nptn","Gabrd","Gabrd","Vamp2")]
+
+#"Itpka"  "Adgrb1" "Mef2c"  "Grin2a" "Nfatc4"
+ #[6] "Rims3"  "Calb1"  "Atp2b2" "Grin1"  "Ywhag" 
+#[11] "Bdnf"   "Baiap2" "Vgf"
+#[1] "Adcyap1" "Gria3"   "Gabra4"  "Chrna3"  "Gabrg2" 
+#[6] "Gabra1"  "Grin2a"  "Gabrd"   "Nos1" 
+# [1] "Ptk2b"   "Rgs14"   "Nptn"    "Rasgrf2" "Grin2a" #[6] "Nfatc4"  "Crh"     "Snap25"  "Camk2b"  "Vamp2"  
+
+# "GO:0048167","GO:0060078","GO:0060291","GO:0051968","GO:0090128", "GO:0016082"
+
+
+
+cluster3.18$orig.ident <- ifelse(cluster3.18$orig.ident == "sw","sw", "transpl")
+
+
+DotPlot(brain.integrated, features = myelinationGenes,group.by  = "orig.ident") + RotatedAxis()
+
+DotPlot(cluster3.18, features = synapse,group.by  = "orig.ident") + RotatedAxis()
+
+DotPlot(cluster3.18, features = myelinationGenes,group.by  = "seurat_clusters") + RotatedAxis()
+
+DotPlot(cluster3.18, features = myelinationGenes,group.by  = "orig.ident") + RotatedAxis()
+
+
+myelinationGenes <- c("Id4","Sox10","Plp1","Kcnj10","Mag","Mal","Aspa","Hexb", "Ugt8a","Tmem163","Mbp", "Ntf3", "Tspan2", "Cldn5", "Gal3st1","Psap"  ,"Bcas1", "Gjc3" )
+
+cluster3.18 <- subset(brain.integrated, idents = c("3","18"))
+
+print(SpatialFeaturePlot(object = cluster18, features = "Gpr17", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = "Bcas1", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = "Id4", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = "Psap", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = "Hexb", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = rownames(marker18vs3dr)[1], ncol = 3))
+
+print(SpatialFeaturePlot(object = cluster3.18, features = "Vim", ncol = 3))
+
+print(SpatialFeaturePlot(object = cluster3.18, features = "Snap25", ncol = 3))
+
+
+
+#"GO:0061003"
+#GO:1904036
+#"GO:0032024"
+#"GO:0090128"
+#"
+
+# "GO:0048167","GO:0060078","GO:0060291","GO:0051968","GO:0090128", "GO:0016082"
+
+#Myelin
+#GO:0042552 
+#astrocyte development
+#GO:0014002
+#central nervous system myelination
+#GO:0022010
+# regulation of glial cell migration
+#GO:1903975
+#GO:0098974 
+#GO:0032286
+#GO:0007272
+
+```
+
+###GO analysis for subset transplant
+
+```{r}
+
+#Define universe
+all.genes <- rownames(brain.integrated)
+
+write.csv(markers, file="FindMarkerstNsvsSW.csv")
+
+oesw <- markers[markers$p_val_adj<0.05 & markers$avg_log2FC< -2,]
+oetN <- markers[markers$p_val_adj<0.05 & markers$avg_log2FC> 2,]
+
+# define geneList as 1 if gene is in expressed.genes, 0 otherwise
+geneListtNoe <- ifelse(all.genes %in% rownames(oetN), 1, 0)
+geneListSWoe <- ifelse(all.genes %in% rownames(oesw), 1, 0)
+
+geneListtNoe<- as.vector(geneListtNoe)
+geneListSWoe<- as.vector(geneListSWoe)
+
+names(geneListtNoe) <- all.genes
+names(geneListSWoe) <- all.genes
+
+# Create topGOdata object
+    GOdata <- new("topGOdata",
+        ontology = "BP", # use biological process ontology
+        allGenes = geneListSWoe, #universe
+        geneSelectionFun = function(x)(x == 1),
+              annot = annFUN.org, mapping = "org.Mm.eg.db", ID = "SYMBOL")
+  
+
+# Test for enrichment using Fisher's Exact Test
+resultFisher <- runTest(GOdata, algorithm = "elim", statistic = "fisher")
+    
+GenTable(GOdata, Fisher = resultFisher, topNodes = 20, numChar = 60)
+    
+# Extract significant terms and their corresponding p-values
+table_result <- GenTable(GOdata, Fisher = resultFisher, topNodes = 200, numChar = 60)
+#table_result2 <- table_result[table_result$Significant>=2,]
+df<-NULL
+
+df$go <- paste(table_result$GO.ID[table_result$Fisher < 0.01],table_result$Term[table_result$Fisher < 0.01])
+df$pvalues <- as.numeric(table_result$Fisher[table_result$Fisher < 0.01])
+df$nsig <- as.numeric(table_result$Significant[table_result$Fisher < 0.01])
+df<-as.data.frame(df)
+
+df.0.5 <- df[order(df$pvalues),]
+
+ggplot(df.0.5,  aes(x = reorder(go, -pvalues), y = -log10(pvalues), fill = nsig)) +
+  geom_col() +
+  geom_text(aes(label = nsig),  size = 5, hjust = 1, color="white")+
+  coord_flip()
+
+
+
+
+
+print(SpatialFeaturePlot(object = cluster18, features = "Gpr17", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = "Bcas1", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = "Id4", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = "Psap", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = "Hexb", ncol = 3))
+print(SpatialFeaturePlot(object = cluster3.18, features = rownames(marker18vs3dr)[1], ncol = 3))
+
+print(SpatialFeaturePlot(object = cluster3.18, features = "Vim", ncol = 3))
+
+print(SpatialFeaturePlot(object = cluster3.18, features = "Snap25", ncol = 3))
+
+
+
+#"GO:0061003"
+#GO:1904036
+#"GO:0032024"
+#"GO:0090128"
+#"
+
+# "GO:0048167","GO:0060078","GO:0060291","GO:0051968","GO:0090128", "GO:0016082"
+
+#Myelin
+#GO:0042552 
+#astrocyte development
+#GO:0014002
+#central nervous system myelination
+#GO:0022010
+# regulation of glial cell migration
+#GO:1903975
+#GO:0098974 
+#GO:0032286
+#GO:0007272
+
+```
